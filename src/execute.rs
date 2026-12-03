@@ -132,7 +132,7 @@ impl EndpointListener {
 pub async fn run_to_completion(guest: GuestHandle) -> Option<anyhow::Error> {
     match guest.handle.await {
         Ok(Ok(())) => None,
-        Ok(Err(ExecutionError::WasmTrap(e))) => Some(e),
+        Ok(Err(ExecutionError::WasmTrap(e))) => Some(anyhow::anyhow!("{}", e)),
         Ok(Err(e)) => Some(anyhow::anyhow!("guest execution failed: {}", e)),
         Err(e) => Some(anyhow::anyhow!("guest task panicked: {}", e)),
     }
@@ -902,7 +902,7 @@ impl ExecuteCtx {
                     "There was an error handling the request {}",
                     e.to_string()
                 );
-                (anyhow_response(&e), Some(e), None)
+                (wasmtime_response(&e), Some(anyhow::anyhow!("{}", e)), None)
             }
             Err(e) => panic!("failed to run guest: {}", e),
         }
@@ -932,14 +932,16 @@ impl ExecuteCtx {
 
         match self.instance_pre.as_ref() {
             Instance::Component(component, instance_pre) => {
-                let profiler = self.guest_profile_config.as_deref().map(|pcfg| {
+                let profiler = self.guest_profile_config.as_deref().and_then(|pcfg| {
                     let program_name = "main";
                     GuestProfiler::new_component(
+                        &self.engine,
                         program_name,
                         pcfg.sample_period,
                         component.clone(),
                         std::iter::empty(),
                     )
+                    .ok()
                 });
 
                 let req = sandbox.downstream_request();
@@ -965,7 +967,7 @@ impl ExecuteCtx {
 
                     Ok(Err(())) => {
                         event!(Level::ERROR, "WebAssembly exited with an error");
-                        Err(ExecutionError::WasmTrap(anyhow::Error::msg("failed")))
+                        Err(ExecutionError::WasmTrap(wasmtime::Error::msg("failed")))
                     }
 
                     Err(e) => {
@@ -1011,13 +1013,15 @@ impl ExecuteCtx {
             }
 
             Instance::Module(module, instance_pre) => {
-                let profiler = self.guest_profile_config.as_deref().map(|pcfg| {
+                let profiler = self.guest_profile_config.as_deref().and_then(|pcfg| {
                     let program_name = "main";
                     GuestProfiler::new(
+                        &self.engine,
                         program_name,
                         pcfg.sample_period,
                         vec![(program_name.to_string(), module.clone())],
                     )
+                    .ok()
                 });
 
                 // We currently have to postpone linking and instantiation to the guest task
@@ -1109,12 +1113,14 @@ impl ExecuteCtx {
 
         let (module, instance_pre) = self.instance_pre.unwrap_module();
 
-        let profiler = self.guest_profile_config.as_deref().map(|pcfg| {
+        let profiler = self.guest_profile_config.as_deref().and_then(|pcfg| {
             GuestProfiler::new(
+                &self.engine,
                 program_name,
                 pcfg.sample_period,
                 vec![(program_name.to_string(), module.clone())],
             )
+            .ok()
         });
 
         let mut store = create_store(&self, sandbox, profiler, |builder| {
@@ -1157,7 +1163,7 @@ impl ExecuteCtx {
         // finished.
         drop(receiver);
 
-        result
+        result.map_err(|e| anyhow::anyhow!("{}", e))
     }
 
     /// Create a fork of this execution context, sharing the engine and compiled module
@@ -1333,7 +1339,7 @@ impl ExecuteCtxBuilder {
 
 fn write_profile_to_file(profile: Box<GuestProfiler>, path: &PathBuf) {
     match std::fs::File::create(path)
-        .map_err(anyhow::Error::new)
+        .map_err(wasmtime::Error::msg)
         .and_then(|output| profile.finish(std::io::BufWriter::new(output)))
     {
         Err(e) => {
@@ -1378,10 +1384,17 @@ fn guest_result_to_response(resp: Response<Body>, err: Option<anyhow::Error>) ->
 
 fn exec_err_to_response(err: &ExecutionError) -> Response<Body> {
     if let ExecutionError::WasmTrap(e) = err {
-        anyhow_response(e)
+        wasmtime_response(e)
     } else {
         panic!("failed to run guest: {err}")
     }
+}
+
+fn wasmtime_response(err: &wasmtime::Error) -> Response<Body> {
+    Response::builder()
+        .status(hyper::StatusCode::INTERNAL_SERVER_ERROR)
+        .body(Body::from(format!("{err:?}").into_bytes()))
+        .unwrap()
 }
 
 fn anyhow_response(err: &anyhow::Error) -> Response<Body> {
@@ -1413,7 +1426,6 @@ fn configure_wasmtime(
     let mut config = Config::new();
     config.debug_info(false); // Keep this disabled - wasmtime will hang if enabled
     config.wasm_backtrace_details(WasmBacktraceDetails::Enable);
-    config.async_support(true);
     config.epoch_interruption(true);
     config.profiler(profiling_strategy);
 
